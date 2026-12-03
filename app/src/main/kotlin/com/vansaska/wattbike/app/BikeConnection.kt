@@ -1,6 +1,7 @@
 package com.vansaska.wattbike.app
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -64,7 +65,6 @@ class BikeConnection(private val context: Context) {
     private var gatt: BluetoothGatt? = null
     private var controlPoint: BluetoothGattCharacteristic? = null
     private var wantAddress: String? = null
-    private var reconnectAttempts = 0
 
     private val ops = ArrayDeque<() -> Boolean>()
     private var busy = false
@@ -84,6 +84,11 @@ class BikeConnection(private val context: Context) {
     private var triedWide = false
 
     val bluetoothEnabled: Boolean get() = adapter?.isEnabled == true
+
+    private companion object {
+        /** How long one connection attempt gets before it's treated as stuck. */
+        const val ATTEMPT_MS = 12_000L
+    }
 
     // ---------- scanning ----------
 
@@ -119,35 +124,179 @@ class BikeConnection(private val context: Context) {
     }
 
     // ---------- connecting ----------
+    //
+    // Connecting is supervised: each attempt starts with a fresh scan for the bike (some phones
+    // won't connect to a device they haven't just seen), and gets [ATTEMPT_MS] to reach the point
+    // where the bike's services are ready. Failed attempts clear Android's cached copy of the
+    // bike's services and try again; the third failure switches Bluetooth off and on, which is
+    // what clears a stuck Bluetooth stack.
+
+    private var attempt = 0
+    private val watchdog = Runnable { attemptFailed("timed out") }
+    private var targetedScan: ScanCallback? = null
+    private var discovering = false
+
+    /** Connect if not already connected or connecting: to [savedAddress], or to the first Wattbike found. */
+    fun autoConnect(savedAddress: String?, onChosen: (String, String) -> Unit) {
+        if (!bluetoothEnabled) return
+        val st = _state.value.status
+        if (st == LinkStatus.CONNECTED || st == LinkStatus.CONNECTING || wantAddress != null || discovering) return
+        if (savedAddress != null) {
+            connect(savedAddress)
+            return
+        }
+        // No bike saved yet: look for one and take it if it's clearly the Wattbike.
+        discovering = true
+        startScan()
+        main.postDelayed({
+            discovering = false
+            val list = _found.value
+            val pick = list.firstOrNull { it.name.contains("wattbike", true) || it.name.contains("proton", true) }
+                ?: list.singleOrNull()
+            if (pick != null) {
+                onChosen(pick.address, pick.name)
+                connect(pick.address)
+            } else {
+                stopScan()
+            }
+        }, 5000)
+    }
 
     fun connect(address: String) {
         stopScan()
         wantAddress = address
-        reconnectAttempts = 0
-        openGatt(address)
+        attempt = 0
+        beginAttempt()
     }
 
-    private fun openGatt(address: String) {
-        val device: BluetoothDevice = adapter?.getRemoteDevice(address) ?: return
-        closeGatt()
-        update { it.copy(status = LinkStatus.CONNECTING, deviceName = device.name ?: it.deviceName, hasControl = false, message = null) }
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+    private fun beginAttempt() {
+        val address = wantAddress ?: return
+        val bt = adapter ?: return
+        if (!bt.isEnabled) {
+            update { it.copy(status = LinkStatus.DISCONNECTED, message = "Bluetooth is off") }
+            return
+        }
+        closeGatt(refreshCache = attempt > 0)
+        update {
+            it.copy(
+                status = LinkStatus.CONNECTING, hasControl = false,
+                message = if (attempt == 0) null else "Still connecting… (try ${attempt + 1})",
+            )
+        }
+        main.removeCallbacks(watchdog)
+        main.postDelayed(watchdog, ATTEMPT_MS)
+        scanFor(address) { device ->
+            if (wantAddress != address) return@scanFor
+            update { it.copy(deviceName = device.name ?: it.deviceName) }
+            gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        }
+    }
+
+    /** Briefly scans for [address] so the phone has just seen it, then hands over the device. */
+    private fun scanFor(address: String, then: (BluetoothDevice) -> Unit) {
+        val bt = adapter ?: return
+        val scanner = bt.bluetoothLeScanner
+        if (scanner == null) { then(bt.getRemoteDevice(address)); return }
+        var done = false
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                main.post {
+                    if (done) return@post
+                    done = true
+                    runCatching { scanner.stopScan(this) }
+                    targetedScan = null
+                    then(result.device)
+                }
+            }
+            override fun onScanFailed(errorCode: Int) {
+                main.post { if (!done) { done = true; targetedScan = null; then(bt.getRemoteDevice(address)) } }
+            }
+        }
+        targetedScan?.let { runCatching { scanner.stopScan(it) } }
+        targetedScan = cb
+        val filter = ScanFilter.Builder().setDeviceAddress(address).build()
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        runCatching { scanner.startScan(listOf(filter), settings, cb) }
+        main.postDelayed({
+            if (!done) {
+                done = true
+                runCatching { scanner.stopScan(cb) }
+                targetedScan = null
+                then(bt.getRemoteDevice(address)) // not seen in 5 s: try the direct route anyway
+            }
+        }, 5000)
+    }
+
+    /** An attempt failed (timed out, or the link dropped before it was ready). */
+    private fun attemptFailed(why: String) {
+        if (wantAddress == null) return
+        Log.w(tag, "Connect attempt ${attempt + 1} failed: $why")
+        main.removeCallbacks(watchdog)
+        attempt++
+        when {
+            attempt == 3 -> restartBluetooth()
+            attempt >= 7 -> {
+                closeGatt(refreshCache = true)
+                update { it.copy(status = LinkStatus.DISCONNECTED, message = "Couldn't connect to the bike. Is it awake? Tap Connect to try again.") }
+                wantAddress = null
+            }
+            else -> main.postDelayed({ beginAttempt() }, 1500)
+        }
+    }
+
+    /** Switches Bluetooth off and on (allowed because the app targets Android 12), then retries. */
+    @Suppress("DEPRECATION")
+    private fun restartBluetooth() {
+        val bt = adapter ?: return
+        closeGatt(refreshCache = true)
+        update { it.copy(status = LinkStatus.CONNECTING, message = "Restarting Bluetooth…") }
+        val off = runCatching { bt.disable() }.getOrDefault(false)
+        if (!off) {
+            update { it.copy(message = "Couldn't restart Bluetooth automatically: try turning it off and on") }
+            main.postDelayed({ beginAttempt() }, 1500)
+            return
+        }
+        waitFor({ bt.state == BluetoothAdapter.STATE_OFF }, 8000) {
+            runCatching { bt.enable() }
+            waitFor({ bt.isEnabled }, 10_000) {
+                main.postDelayed({ beginAttempt() }, 1500)
+            }
+        }
+    }
+
+    private fun waitFor(condition: () -> Boolean, timeoutMs: Long, then: () -> Unit) {
+        val start = SystemClock.elapsedRealtime()
+        fun check() {
+            if (condition() || SystemClock.elapsedRealtime() - start > timeoutMs) then()
+            else main.postDelayed({ check() }, 250)
+        }
+        check()
     }
 
     fun disconnect() {
         wantAddress = null
+        discovering = false
         main.removeCallbacksAndMessages(null)
+        targetedScan?.let { cb -> runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) } }
+        targetedScan = null
         gatt?.let { g ->
             controlPoint?.let { cp -> runCatching { writeNow(g, cp, Ftms.reset()) } }
         }
         main.postDelayed({ closeGatt(); update { BikeState() } }, 300)
     }
 
-    private fun closeGatt() {
+    private fun closeGatt(refreshCache: Boolean = false) {
         ops.clear()
         busy = false
         main.removeCallbacks(opTimeout)
-        gatt?.let { runCatching { it.disconnect() }; runCatching { it.close() } }
+        gatt?.let { g ->
+            if (refreshCache) {
+                // Hidden API: drops Android's cached service list, a common cause of stuck connections.
+                runCatching { g.javaClass.getMethod("refresh").invoke(g) }
+            }
+            runCatching { g.disconnect() }
+            runCatching { g.close() }
+        }
         gatt = null
         controlPoint = null
         sent = null
@@ -210,16 +359,20 @@ class BikeConnection(private val context: Context) {
             main.post {
             if (g != gatt) return@post
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                reconnectAttempts = 0
-                update { it.copy(status = LinkStatus.CONNECTING, message = "Discovering services…") }
+                update { it.copy(status = LinkStatus.CONNECTING) }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                val wasReady = _state.value.status == LinkStatus.CONNECTED
                 closeGatt()
-                val addr = wantAddress
-                if (addr != null && reconnectAttempts < 20) {
-                    reconnectAttempts++
-                    update { it.copy(status = LinkStatus.CONNECTING, hasControl = false, message = "Connection lost, reconnecting…") }
-                    main.postDelayed({ if (wantAddress == addr) openGatt(addr) }, 2000)
+                if (wantAddress != null) {
+                    if (wasReady) {
+                        // Dropped mid-ride: start a fresh round of attempts.
+                        attempt = 0
+                        update { it.copy(status = LinkStatus.CONNECTING, hasControl = false, message = "Connection lost, reconnecting…") }
+                        main.postDelayed({ beginAttempt() }, 1000)
+                    } else {
+                        attemptFailed("disconnected (status $status)")
+                    }
                 } else {
                     update { it.copy(status = LinkStatus.DISCONNECTED, hasControl = false, message = "Disconnected") }
                 }
@@ -238,6 +391,8 @@ class BikeConnection(private val context: Context) {
             val data = svc.getCharacteristic(Ftms.INDOOR_BIKE_DATA)
             val cp = svc.getCharacteristic(Ftms.CONTROL_POINT)
             controlPoint = cp
+            main.removeCallbacks(watchdog)
+            attempt = 0
             update { it.copy(status = LinkStatus.CONNECTED, message = null) }
             svc.getCharacteristic(Ftms.FEATURE)?.let { c -> enqueue { g.readCharacteristic(c) } }
             svc.getCharacteristic(Ftms.RESISTANCE_RANGE)?.let { c -> enqueue { g.readCharacteristic(c) } }

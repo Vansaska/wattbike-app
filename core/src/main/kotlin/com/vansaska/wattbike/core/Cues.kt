@@ -14,9 +14,6 @@ enum class Cue(val phrase: String) {
 }
 
 object CueRules {
-    /** The cue sounds in the last second of a phase, so it lands as the phase ends. */
-    const val LEAD_SECONDS = 1
-
     /** Which cue (if any) announces the move from [cur] to [next] in [plan]. */
     fun cueFor(plan: Plan, curIndex: Int): Cue? {
         val segs = plan.segments

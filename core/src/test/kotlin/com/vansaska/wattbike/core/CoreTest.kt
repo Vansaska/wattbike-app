@@ -181,8 +181,9 @@ class CoreTest {
             listOf(Cue.ERG_ON, Cue.SPEED_UP, Cue.EASE_OFF, Cue.LAST_ONE, Cue.EASE_OFF, Cue.COOL_DOWN, Cue.DONE),
             cues.map { it.second },
         )
-        // Cues come in the last second before each change (150 s = first change).
-        assertTrue(cues[1].first == 149, "speed-up cue at ${cues[1].first}")
+        // Cues come exactly as each change happens (150 s = first change).
+        assertEquals(150, cues[1].first, "speed-up cue")
+        assertEquals(149.0, RideSession(w, 200).let { r -> r.tick(0, pedal); r.tick(1000, pedal); r.secondsToNextChange()!! }, 0.001)
         assertTrue(s.energyPct in 1..200)
         assertTrue(abs(w.toSegments().kilojoules(200) - s.plannedKj) <= 3, "planned ${s.plannedKj}")
         // Energy is measured against the plan at the intensity actually ridden.

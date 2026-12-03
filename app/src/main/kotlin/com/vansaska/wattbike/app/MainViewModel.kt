@@ -113,7 +113,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Pick up new and changed workouts automatically every time the app opens.
         sync(quiet = true)
-        prefs.lastDeviceAddress?.let { if (bike.bluetoothEnabled && hasBluetoothPermissions(app)) bike.connect(it) }
+        autoConnect()
     }
 
     // ---------- navigation ----------
@@ -158,9 +158,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- bike ----------
 
     /** Called once Bluetooth permission is granted. */
-    fun onPermissionsGranted() {
-        val addr = prefs.lastDeviceAddress
-        if (addr != null && bike.state.value.status == LinkStatus.DISCONNECTED && bike.bluetoothEnabled) bike.connect(addr)
+    fun onPermissionsGranted() = autoConnect()
+
+    /**
+     * Connect to the bike whenever the app is open: the saved one, or the first Wattbike found.
+     * Does nothing if already connected or connecting, or if Bluetooth is off or not permitted.
+     */
+    fun autoConnect() {
+        if (!hasBluetoothPermissions(getApplication()) || !bike.bluetoothEnabled) return
+        bike.autoConnect(prefs.lastDeviceAddress) { address, name ->
+            prefs.lastDeviceAddress = address
+            prefs.lastDeviceName = name
+        }
     }
 
     fun connectBike(address: String, name: String) {
@@ -234,7 +243,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 applyTarget(s)
                 s.pollCue()?.let { showCue(it) }
                 publish(s)
-                delay(1000)
+                // Normally once a second, but land the next tick exactly on the next step change,
+                // so the cue, the blob's burst and the graph all switch at the same moment.
+                val toChange = s.secondsToNextChange()
+                val waitMs = if (toChange != null && toChange < 1.0) (toChange * 1000).toLong() + 15 else 1000L
+                delay(waitMs.coerceIn(15L, 1000L))
             }
         }
     }

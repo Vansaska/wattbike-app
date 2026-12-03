@@ -1,6 +1,14 @@
 package com.vansaska.wattbike.app.ui
 
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.vansaska.wattbike.app.bluetoothPermissions
+import com.vansaska.wattbike.app.hasBluetoothPermissions
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.LocalContext
@@ -17,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -65,6 +74,28 @@ fun AppRoot(vm: MainViewModel) {
             }
         }
         val top = stack.last()
+
+        // Whenever the app is open, connect to the bike: get permission and Bluetooth on first.
+        val context = LocalContext.current
+        val enableBluetooth = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { vm.autoConnect() }
+        val askPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+            if (granted.values.all { it }) {
+                if (!vm.bike.bluetoothEnabled) {
+                    runCatching { enableBluetooth.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
+                } else {
+                    vm.autoConnect()
+                }
+            }
+        }
+        // Ask at most once per app launch, so saying no doesn't bring the prompt straight back.
+        val asked = remember { mutableStateOf(false) }
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            when {
+                !hasBluetoothPermissions(context) -> if (!asked.value) { asked.value = true; askPermission.launch(bluetoothPermissions) }
+                !vm.bike.bluetoothEnabled -> if (!asked.value) { asked.value = true; runCatching { enableBluetooth.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) } }
+                else -> vm.autoConnect()
+            }
+        }
         // Landscape on the bike; portrait for the ride report, when you pick the phone up.
         val activity = LocalContext.current as? Activity
         LaunchedEffect(top) {

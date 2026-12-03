@@ -106,13 +106,20 @@ class RideSession(
     /** Work done so far as a percentage of the plan's total. */
     val energyPct: Int get() = if (plannedKj > 0) (workKj * 100 / plannedKj).roundToInt() else 0
 
-    private var cuedIndex = -1
+    /** Segment index at the previous poll; -1 = don't cue on the next change of index. */
+    private var lastIndex = -1
     private var doneCued = false
     private var wasInAmnesty = amnestySeconds > 0
 
-    /** Returns a cue to speak now, at most once per change. Call once per tick. */
+    /**
+     * Returns a cue to play now: on the first tick of a new phase, so it lands with the change
+     * itself. Call once per tick, after [tick].
+     */
     fun pollCue(): Cue? {
         if (state != RideState.RUNNING) return null
+        val i = plan.indexAt(elapsed)
+        val prev = lastIndex
+        lastIndex = i
         if (wasInAmnesty && !inAmnesty) {
             wasInAmnesty = false
             return Cue.ERG_ON
@@ -121,11 +128,20 @@ class RideSession(
             if (!doneCued) { doneCued = true; return Cue.DONE }
             return null
         }
-        val i = plan.indexAt(elapsed)
-        if (i < 0 || i == cuedIndex) return null
-        if (secondsLeftInSegment > CueRules.LEAD_SECONDS) return null
-        cuedIndex = i
-        return CueRules.cueFor(plan, i)
+        if (prev < 0 || i <= prev) return null
+        return CueRules.cueFor(plan, i - 1)
+    }
+
+    /**
+     * Seconds until the next change (a new step, or the end of the free warm-up), so the
+     * caller can time its next tick to land exactly on it. Null when not riding.
+     */
+    fun secondsToNextChange(): Double? {
+        if (state != RideState.RUNNING) return null
+        val c = mutableListOf<Double>()
+        currentSegment?.let { c += it.end - elapsed }
+        if (inAmnesty) c += amnestySeconds - elapsed
+        return c.filter { it > 0 }.minOrNull()
     }
 
     val targetCadence: Int? get() = if (planComplete) null else currentSegment?.cadence
@@ -222,7 +238,7 @@ class RideSession(
     fun takeRoute(option: RouteOption) {
         val at = elapsed.toInt()
         plan = plan.replaceFrom(at, option.segments)
-        cuedIndex = -1
+        lastIndex = -1
         events += RideEvent(at, "Took a different route: ${option.title}")
     }
 

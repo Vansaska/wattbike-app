@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -236,8 +237,9 @@ fun RideContent(
       Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 12.dp)) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-            // Scale the big type to the height available, so everything fits on shorter phones.
-            val k = (maxHeight / 300.dp).coerceIn(0.5f, 1f)
+            // Scale the big type to the height available, so everything fits on shorter phones,
+            // and undo the phone's text-size setting (sp grows with it; the space doesn't).
+            val k = (maxHeight / 300.dp).coerceIn(0.5f, 1f) / LocalDensity.current.fontScale.coerceAtLeast(0.5f)
             val blobMax = minOf(maxHeight * 1.18f, maxWidth * 0.5f)
             Row(Modifier.fillMaxSize()) {
                 // Left: cadence, the number you control, on its colour signal.

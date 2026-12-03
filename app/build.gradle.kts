@@ -14,7 +14,9 @@ android {
     defaultConfig {
         applicationId = "com.vansaska.wattbike"
         minSdk = 29
-        targetSdk = 35
+        // Android 12 target on purpose: apps targeting 13+ may not switch Bluetooth off and on,
+        // which the app does as a last resort when the connection is stuck.
+        targetSdk = 32
         // CI sets BUILD_NUMBER so every build can be installed over the previous one.
         versionCode = (System.getenv("BUILD_NUMBER") ?: "1").toInt()
         versionName = "0.1." + (System.getenv("BUILD_NUMBER") ?: "dev")
