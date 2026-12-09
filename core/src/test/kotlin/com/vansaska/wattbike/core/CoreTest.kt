@@ -203,4 +203,17 @@ class CoreTest {
         val f = assertNotNull(Ftms.parseFeatures(byteArrayOf(0, 0, 0, 0, 0x0C, 0, 0, 0)))
         assertTrue(f.resistanceTarget && f.powerTarget)
     }
+
+    @Test fun countdownRoundsUp() {
+        val w = Workout("t", "T", steps = listOf(Step.steady(10, 60), Step.steady(10, 80)))
+        val s = RideSession(w, ftp = 200)
+        val pedal = BikeData(cadenceRpm = 90.0, powerW = 120)
+        s.tick(0, pedal)                                   // starts riding
+        var t = 300L
+        while (s.elapsed < 9.0) { s.tick(t, pedal); t += 1000 }  // ticks at 0.3, 1.3 ... 9.3 s
+        assertTrue(s.elapsed in 9.0..9.9, "elapsed ${s.elapsed}")
+        assertEquals(1, s.secondsLeftInSegment)            // shows 0:01, not 0:00
+        s.tick(10_000, pedal)                              // exactly 10.0 s: new step
+        assertEquals(10, s.secondsLeftInSegment)
+    }
 }

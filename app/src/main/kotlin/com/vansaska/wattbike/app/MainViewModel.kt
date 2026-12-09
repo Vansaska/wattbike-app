@@ -67,6 +67,9 @@ data class RideUi(
     val segmentIndex: Int = 0,
     val segmentDuration: Int = 0,
     val amnestyTotal: Int = 0,
+    /** Exact (fractional) seconds, for the blob and the graph marker. */
+    val elapsedExact: Double = elapsed.toDouble(),
+    val phaseLeftExact: Double = segmentLeft.toDouble(),
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -313,6 +316,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             segmentIndex = s.plan.indexAt(s.elapsed),
             segmentDuration = s.currentSegment?.duration ?: 0,
             amnestyTotal = s.amnestySeconds,
+            elapsedExact = s.elapsed,
+            phaseLeftExact = if (s.inAmnesty) s.amnestyLeftExact else s.exactLeftInSegment,
         )
     }
 

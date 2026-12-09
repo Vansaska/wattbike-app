@@ -51,7 +51,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -193,6 +195,23 @@ private val BigNumber = TextStyle(
     lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.Both),
 )
 
+/**
+ * Lets the content be as tall as it likes, then shrinks it (scale, not reflow) if it's taller than
+ * the space, so nothing is ever cut off or covered whatever the phone's text and display size.
+ */
+private fun Modifier.fitHeight(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+    val maxH = constraints.maxHeight
+    val scale = if (maxH != Constraints.Infinity && placeable.height > maxH) maxH.toFloat() / placeable.height else 1f
+    val h = if (maxH != Constraints.Infinity) minOf(placeable.height, maxH) else placeable.height
+    layout(placeable.width, h) {
+        placeable.placeWithLayer(0, (h - placeable.height) / 2) {
+            scaleX = scale; scaleY = scale
+            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+        }
+    }
+}
+
 private val stepCountRegex = Regex("""^(.*) \((\d+/\d+)\)$""")
 
 /** The ride screen's layout, with no dependency on the view model (also used for screenshots). */
@@ -210,12 +229,11 @@ fun RideContent(
     val reading = paceOf(r.cadence, aim)
     val palette = paletteFor(reading.pace)
     // How much of the current phase is left: the blob shrinks with it and is gone as it ends.
-    val phaseLeft = when {
-        r.inAmnesty -> if (r.amnestyTotal > 0) r.amnestyLeft.toFloat() / r.amnestyTotal else 1f
-        r.planComplete -> 0f
-        r.segmentDuration > 0 -> r.segmentLeft.toFloat() / r.segmentDuration
-        else -> 1f
+    val phaseTotal = when {
+        r.inAmnesty -> r.amnestyTotal.toDouble()
+        else -> r.segmentDuration.toDouble()
     }
+    val phaseLeftSec = if (r.planComplete) 0.0 else r.phaseLeftExact
     val phaseKey = if (r.inAmnesty) -2 else r.segmentIndex
     val ticking = r.state == RideState.RUNNING
 
@@ -244,8 +262,8 @@ fun RideContent(
             Row(Modifier.fillMaxSize()) {
                 // Left: cadence, the number you control, on its colour signal.
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                    CadenceBlob(reading.pace, phaseLeft, phaseKey, ticking, blobMax)
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CadenceBlob(reading.pace, phaseLeftSec, phaseTotal, phaseKey, ticking, blobMax)
+                    Column(Modifier.fitHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("rpm", fontFamily = InterTight, fontWeight = FontWeight.SemiBold, fontSize = (15 * k).sp, modifier = Modifier.padding(bottom = 4.dp))
                         Text(
                             r.cadence?.toString() ?: "–",
@@ -278,7 +296,8 @@ fun RideContent(
                     }
                 }
                 // Right: where you are in the step.
-                Column(Modifier.weight(1f).fillMaxHeight().padding(start = 24.dp), verticalArrangement = Arrangement.Center) {
+                Box(Modifier.weight(1f).fillMaxHeight().padding(start = 24.dp), contentAlignment = Alignment.CenterStart) {
+                Column(Modifier.fitHeight()) {
                     Text(
                         buildAnnotatedString {
                             append(stepName)
@@ -302,10 +321,11 @@ fun RideContent(
                         fontFamily = InterTight, fontWeight = FontWeight.Medium, fontSize = (24 * k).sp, letterSpacing = (-0.02).em, maxLines = 1,
                     )
                 }
+                }
             }
             }
 
-            RideGraph(r.segments, r.elapsed, Modifier.fillMaxWidth().height(66.dp).padding(top = 6.dp))
+            RideGraph(r.segments, r.elapsedExact, Modifier.fillMaxWidth().height(66.dp).padding(top = 6.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
                 Text("energy ${r.energyPct}%", fontFamily = InterTight, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -392,7 +412,7 @@ private fun Pill(
  * phase runs and is gone as it ends; when the next phase starts it bursts back in a flicker.
  */
 @Composable
-fun CadenceBlob(pace: Pace, phaseLeft: Float, phaseKey: Int, ticking: Boolean, maxSize: Dp) {
+fun CadenceBlob(pace: Pace, phaseLeftSec: Double, phaseTotalSec: Double, phaseKey: Int, ticking: Boolean, maxSize: Dp) {
     val pal = paletteFor(pace)
     val fade = tween<Color>(300)
     val ring by animateColorAsState(pal.ring, fade, label = "ring")
@@ -400,8 +420,10 @@ fun CadenceBlob(pace: Pace, phaseLeft: Float, phaseKey: Int, ticking: Boolean, m
     val core by animateColorAsState(pal.core, fade, label = "core")
     val hot by animateColorAsState(pal.hot, fade, label = "hot")
 
-    // Shrink smoothly between the once-a-second updates, aiming at where it will be next second.
-    val shrink = remember { Animatable(phaseLeft.coerceIn(0f, 1f)) }
+    fun frac(sec: Double) = if (phaseTotalSec > 0) (sec / phaseTotalSec).toFloat().coerceIn(0f, 1f) else 1f
+    // Shrink smoothly between updates: aim at where it will be one second on, or at zero exactly
+    // when the phase ends if that's sooner.
+    val shrink = remember { Animatable(frac(phaseLeftSec)) }
     val nova = remember { Animatable(1f) }
     var lastKey by remember { mutableStateOf(phaseKey) }
     LaunchedEffect(phaseKey) {
@@ -412,10 +434,12 @@ fun CadenceBlob(pace: Pace, phaseLeft: Float, phaseKey: Int, ticking: Boolean, m
             nova.animateTo(1f, tween(1200, easing = LinearEasing))
         }
     }
-    LaunchedEffect(phaseLeft, ticking) {
+    LaunchedEffect(phaseLeftSec, ticking) {
         if (nova.value < 1f) return@LaunchedEffect
-        if (ticking) shrink.animateTo(phaseLeft.coerceIn(0f, 1f), tween(1000, easing = LinearEasing))
-        else shrink.snapTo(phaseLeft.coerceIn(0f, 1f))
+        if (!ticking) { shrink.snapTo(frac(phaseLeftSec)); return@LaunchedEffect }
+        val step = minOf(1.0, phaseLeftSec)
+        shrink.snapTo(frac(phaseLeftSec))
+        shrink.animateTo(frac(phaseLeftSec - step), tween((step * 1000).toInt().coerceAtLeast(1), easing = LinearEasing))
     }
     val (novaScale, novaAlpha) = novaFrame(nova.value)
     // Radius follows a gentle curve so the blob stays readable for most of the phase.
@@ -476,19 +500,19 @@ private fun novaFrame(p: Float): Pair<Float, Float> = when {
 
 /** Workout profile: efforts solid ink, the rest pale; done parts faded; a line marks now. */
 @Composable
-fun RideGraph(segments: List<Segment>, elapsed: Int, modifier: Modifier) {
+fun RideGraph(segments: List<Segment>, elapsed: Double, modifier: Modifier) {
     Canvas(modifier) {
         val total = segments.lastOrNull()?.end ?: return@Canvas
         if (total <= 0) return@Canvas
         val top = 8.dp.toPx()
         val h = size.height - top
         val peak = (segments.maxOf { it.maxPct } * 1.05).coerceAtLeast(60.0)
-        val gap = 3.dp.toPx()
-        fun x(t: Int) = t.toFloat() / total * size.width
+        fun x(t: Double) = (t / total * size.width).toFloat()
         fun y(p: Double) = size.height - (p / peak * h).toFloat()
         for (s in segments) {
-            val x0 = x(s.start) + gap / 2
-            val x1 = (x(s.end) - gap / 2).coerceAtLeast(x0 + 1f)
+            // No gaps between steps, so the marker meets the next bar exactly as the step changes.
+            val x0 = x(s.start.toDouble())
+            val x1 = x(s.end.toDouble()).coerceAtLeast(x0 + 1f)
             val path = Path().apply {
                 moveTo(x0, size.height); lineTo(x0, y(s.fromPct)); lineTo(x1, y(s.toPct)); lineTo(x1, size.height); close()
             }
@@ -496,7 +520,7 @@ fun RideGraph(segments: List<Segment>, elapsed: Int, modifier: Modifier) {
             val base = if (effort) Ink else Ink.copy(alpha = 0.16f)
             drawPath(path, if (s.end <= elapsed) base.copy(alpha = base.alpha * 0.3f) else base)
         }
-        val px = x(elapsed.coerceIn(0, total))
+        val px = x(elapsed.coerceIn(0.0, total.toDouble()))
         drawRect(Ink, topLeft = Offset(px - 1.dp.toPx(), 0f), size = androidx.compose.ui.geometry.Size(2.dp.toPx(), size.height))
     }
 }

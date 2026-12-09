@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.SoundPool
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -54,14 +55,30 @@ class CuePlayer(private val context: Context) {
 
     private fun key(cue: Cue) = cue.name.lowercase(Locale.ROOT)
 
+    // Chimes and beeps are loaded up front so they start the instant they're asked for
+    // (MediaPlayer takes a noticeable moment to open a file each time).
+    private val pool = SoundPool.Builder().setMaxStreams(2).setAudioAttributes(attrs).build()
+    private val loaded = mutableMapOf<String, Int>()
+
+    init {
+        for (style in listOf("chime", "beep")) for (cue in Cue.entries) {
+            val id = raw(style + "_" + key(cue))
+            if (id != 0) loaded[style + "_" + key(cue)] = pool.load(context, id, 1)
+        }
+    }
+
     /** Plays the cue's sound ("chime", "beep" or "none") and/or its spoken phrase, sound first. */
     fun play(cue: Cue, sound: String, voice: Boolean) {
-        val chime = sound == "chime" || sound == "beep"
-        if (!chime && !voice) return
-        audio.requestAudioFocus(focus)
-        if (chime && playClip(raw(sound + "_" + key(cue))) { if (voice) speak(cue) else audio.abandonAudioFocusRequest(focus) }) return
-        if (voice) speak(cue) else audio.abandonAudioFocusRequest(focus)
+        val soundId = if (sound == "chime" || sound == "beep") loaded[sound + "_" + key(cue)] else null
+        if (soundId != null) {
+            pool.play(soundId, 1f, 1f, 1, 0, 1f)
+            if (voice) handler.postDelayed({ audio.requestAudioFocus(focus); speak(cue) }, 700)
+            return
+        }
+        if (voice) { audio.requestAudioFocus(focus); speak(cue) }
     }
+
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun speak(cue: Cue) {
         // A recorded voice clip (res/raw/cue_<name>) wins over the phone's text-to-speech.
@@ -89,6 +106,7 @@ class CuePlayer(private val context: Context) {
     }
 
     fun shutdown() {
+        pool.release()
         player?.release()
         tts.shutdown()
     }

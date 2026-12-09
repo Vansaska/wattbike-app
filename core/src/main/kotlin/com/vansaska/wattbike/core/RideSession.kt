@@ -1,6 +1,7 @@
 package com.vansaska.wattbike.core
 
 import kotlinx.serialization.Serializable
+import kotlin.math.ceil
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -84,7 +85,11 @@ class RideSession(
     val inAmnesty: Boolean
         get() = !amnestyEnded && state != RideState.FINISHED && elapsed < amnestySeconds
 
-    val amnestyLeft: Int get() = if (inAmnesty) (amnestySeconds - elapsed).toInt().coerceAtLeast(0) else 0
+    /** Countdowns round UP, so "0:00" never shows while the phase is still running. */
+    val amnestyLeft: Int get() = if (inAmnesty) ceil(amnestySeconds - elapsed - 1e-6).toInt().coerceAtLeast(0) else 0
+
+    /** Exact seconds left of the free warm-up. */
+    val amnestyLeftExact: Double get() = if (inAmnesty) (amnestySeconds - elapsed).coerceAtLeast(0.0) else 0.0
 
     fun endAmnesty() {
         if (inAmnesty) {
@@ -147,9 +152,12 @@ class RideSession(
     val targetCadence: Int? get() = if (planComplete) null else currentSegment?.cadence
 
     val secondsLeftInSegment: Int
-        get() = currentSegment?.let { (it.end - elapsed).toInt().coerceAtLeast(0) } ?: 0
+        get() = currentSegment?.let { ceil(it.end - elapsed - 1e-6).toInt().coerceAtLeast(0) } ?: 0
 
-    val secondsLeftInWorkout: Int get() = (plan.totalSeconds - elapsed).toInt().coerceAtLeast(0)
+    /** Exact seconds left in the current step. */
+    val exactLeftInSegment: Double get() = currentSegment?.let { (it.end - elapsed).coerceAtLeast(0.0) } ?: 0.0
+
+    val secondsLeftInWorkout: Int get() = ceil(plan.totalSeconds - elapsed - 1e-6).toInt().coerceAtLeast(0)
 
     private fun pedalling(d: BikeData): Boolean =
         (d.cadenceRpm ?: 0.0) >= 10 || (d.powerW ?: 0) >= 15
