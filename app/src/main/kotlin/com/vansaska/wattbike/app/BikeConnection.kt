@@ -132,6 +132,13 @@ class BikeConnection(private val context: Context) {
     // what clears a stuck Bluetooth stack.
 
     private var attempt = 0
+    /** Bumped on every attempt, so a late callback from an earlier attempt can't open a second connection. */
+    private var attemptId = 0
+
+    // Getting control: the bike only takes commands from one connection at a time.
+    private var controlTries = 0
+    private var controlReconnects = 0
+    private val controlCheck = Runnable { onNoControl("no reply") }
     private val watchdog = Runnable { attemptFailed("timed out") }
     private var targetedScan: ScanCallback? = null
     private var discovering = false
@@ -166,6 +173,7 @@ class BikeConnection(private val context: Context) {
         stopScan()
         wantAddress = address
         attempt = 0
+        controlReconnects = 0
         beginAttempt()
     }
 
@@ -185,8 +193,10 @@ class BikeConnection(private val context: Context) {
         }
         main.removeCallbacks(watchdog)
         main.postDelayed(watchdog, ATTEMPT_MS)
+        val id = ++attemptId
         scanFor(address) { device ->
-            if (wantAddress != address) return@scanFor
+            if (id != attemptId || wantAddress != address) return@scanFor
+            if (gatt != null) closeGatt()
             update { it.copy(deviceName = device.name ?: it.deviceName) }
             gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         }
@@ -289,6 +299,7 @@ class BikeConnection(private val context: Context) {
         ops.clear()
         busy = false
         main.removeCallbacks(opTimeout)
+        main.removeCallbacks(controlCheck)
         gatt?.let { g ->
             if (refreshCache) {
                 // Hidden API: drops Android's cached service list, a common cause of stuck connections.
@@ -357,7 +368,12 @@ class BikeConnection(private val context: Context) {
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             main.post {
-            if (g != gatt) return@post
+            if (g != gatt) {
+                // A connection we no longer track: close it, or it could hold control of the bike.
+                runCatching { g.disconnect() }
+                runCatching { g.close() }
+                return@post
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 update { it.copy(status = LinkStatus.CONNECTING) }
                 g.discoverServices()
@@ -400,6 +416,9 @@ class BikeConnection(private val context: Context) {
             if (cp != null) {
                 enqueue { subscribe(g, cp, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) }
                 enqueue { writeNow(g, cp, Ftms.requestControl()) }
+                controlTries = 0
+                main.removeCallbacks(controlCheck)
+                main.postDelayed(controlCheck, 6000)
             } else {
                 update { it.copy(message = "Bike doesn't accept control commands") }
             }
@@ -477,19 +496,54 @@ class BikeConnection(private val context: Context) {
         }
     }
 
+    /**
+     * The bike hasn't given us control (it refused, or never answered). Ask twice more; if it still
+     * won't, drop the connection and reconnect, which frees any control held by an old connection
+     * of ours. If that happens twice, something else (another app) probably has the bike.
+     */
+    private fun onNoControl(why: String) {
+        val g = gatt ?: return
+        val cp = controlPoint ?: return
+        if (_state.value.hasControl) return
+        controlTries++
+        Log.w(tag, "No control ($why), try $controlTries")
+        when {
+            controlTries < 3 -> {
+                update { it.copy(hasControl = false, message = "Asking the bike for control…") }
+                enqueue { writeNow(g, cp, Ftms.requestControl()) }
+                main.removeCallbacks(controlCheck)
+                main.postDelayed(controlCheck, 4000)
+            }
+            controlReconnects < 2 -> {
+                controlReconnects++
+                controlTries = 0
+                update { it.copy(hasControl = false, status = LinkStatus.CONNECTING, message = "Bike wouldn't take commands: reconnecting…") }
+                closeGatt(refreshCache = true)
+                attempt = 0
+                main.postDelayed({ beginAttempt() }, 1500)
+            }
+            else -> update {
+                it.copy(hasControl = false, message = "Bike refused control ($why). Close the Wattbike Hub app or any other cycling app, then tap Connect.")
+            }
+        }
+    }
+
     private fun onControlResponse(op: Int, ok: Boolean, text: String) {
         val g = gatt ?: return
         val cp = controlPoint ?: return
         when (op) {
             Ftms.OP_REQUEST_CONTROL -> if (ok) {
+                main.removeCallbacks(controlCheck)
+                controlTries = 0
+                controlReconnects = 0
                 update { it.copy(hasControl = true, message = null) }
                 enqueue { writeNow(g, cp, Ftms.startOrResume()) }
                 sent = null
                 lastSentAt = 0
                 maybeSend()
             } else {
-                update { it.copy(hasControl = false, message = "Bike refused control ($text). Is another app connected?") }
-                main.postDelayed({ if (gatt == g) enqueue { writeNow(g, cp, Ftms.requestControl()) } }, 3000)
+                main.removeCallbacks(controlCheck)
+                onNoControl(text)
             }
             Ftms.OP_SET_TARGET_RESISTANCE -> if (!ok) {
                 Log.w(tag, "Set resistance failed: $text (wide=$wideResistance)")
